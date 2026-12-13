@@ -175,6 +175,7 @@ from .media_caption import media_caption, transform_max_media_output
 from .mixins.base import (
     _http_body_snippet,
     _is_retryable_http_status,
+    MaxApiResponseError,
     check_max_json_response,
     parse_mute_duration,
     parse_quiet_hours,
@@ -3386,6 +3387,14 @@ class MaxAdapter(MediaUploadMixin, TableRendererMixin, ButtonsMixin, CallbackAut
         content = _strip_table_controls_for_edit(content)
         text = content[:MAX_MESSAGE_LENGTH - 3] + "..." if len(content) > MAX_MESSAGE_LENGTH else content
         text = self._convert_markdown_tables(text)
+        if not text.strip():
+            # MAX refuses an empty edit with 200 + error.edit.empty.result; refusing it here
+            # keeps the failure explicit for the caller (which then falls back to a fresh send)
+            # instead of spending a PUT that cannot succeed.
+            logger.error("MAX: skipped empty edit of %s (source %d chars)",
+                         state.message_id, len(content or ""))
+            return SendResult(success=False, error="Empty edit rejected locally",
+                              raw_response={"rejected": "empty"})
         body = {"text": text, "format": "markdown"}
         client = None
         try:
@@ -3396,9 +3405,20 @@ class MaxAdapter(MediaUploadMixin, TableRendererMixin, ButtonsMixin, CallbackAut
                 json=body,
             )
             resp.raise_for_status()
+            try:
+                # MAX answers a refused edit with HTTP 200 + {"success": false}. Without this
+                # check the finalize edit of a streamed preview is reported as delivered, the
+                # stream consumer marks the turn sent, and the answer is never re-sent.
+                data = check_max_json_response(resp.json())
+            except MaxApiResponseError as refusal:
+                logger.error("MAX: edit refused for %s: %s (%d chars)",
+                             state.message_id, refusal, len(text))
+                return SendResult(success=False, error=f"MAX refused edit: {refusal}",
+                                  raw_response={"code": refusal.code, "message": refusal.api_message},
+                                  retryable=True)
             # MAX clears typing indicator on message edit — renew it
             await self.send_typing(state.chat_id)
-            return SendResult(success=True, message_id=state.message_id, raw_response=resp.json())
+            return SendResult(success=True, message_id=state.message_id, raw_response=data)
         except Exception as e:  # noqa: BLE001 — adapter must not crash on transport/API errors
             self._note_transport_failure(e, client)
             logger.error("MAX: edit_message failed: %s: %s", type(e).__name__, e)

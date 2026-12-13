@@ -73,3 +73,37 @@ async def test_a26_004_disable_link_preview_query_param(make_adapter, max_api):
 
     await a_on.send_buttons("user:42", "Link", [{"type": "callback", "text": "OK", "payload": "ok"}])
     assert max_api.params(max_api.calls("POST", "/messages")[-1]).get("disable_link_preview") == "true"
+
+
+@pytest.mark.asyncio
+async def test_a26_005_edit_treats_http_200_success_false_as_failure(make_adapter, max_api):
+    """The finalize edit of a streamed preview must not report a refused PUT as delivered."""
+    a = make_adapter()
+    a._edit_throttle = 0.0
+    max_api.route("PUT", "/messages", json_body={
+        "success": False, "code": "proto.payload", "message": "error.edit.empty.result",
+    })
+    result = await a.edit_message("user:42", "mid-1", "final text")
+    assert result.success is False
+    assert "error.edit.empty.result" in (result.error or "")
+    assert result.retryable is True
+
+
+@pytest.mark.asyncio
+async def test_a26_005_empty_edit_is_not_sent(make_adapter, max_api):
+    """An empty edit is refused locally: MAX would answer 200 + error.edit.empty.result."""
+    a = make_adapter()
+    a._edit_throttle = 0.0
+    result = await a.edit_message("user:42", "mid-1", "   \n ")
+    assert result.success is False
+    assert max_api.calls("PUT", "/messages") == []
+
+
+@pytest.mark.asyncio
+async def test_a26_005_accepted_edit_still_succeeds(make_adapter, max_api):
+    a = make_adapter()
+    a._edit_throttle = 0.0
+    max_api.route("PUT", "/messages", json_body={"success": True})
+    result = await a.edit_message("user:42", "mid-1", "final text")
+    assert result.success is True
+    assert result.message_id == "mid-1"
